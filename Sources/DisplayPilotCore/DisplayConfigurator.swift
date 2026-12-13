@@ -33,11 +33,11 @@ public enum DisplayConfigurator {
 
     /// Moves the menu bar / dock to `display` by placing it at the origin.
     @discardableResult
-    public static func setMain(_ display: CGDirectDisplayID) -> Bool {
+    public static func setMain(_ display: CGDirectDisplayID, permanently: Bool = true) -> Bool {
         let target = CGDisplayBounds(display).origin
         guard target != .zero else { return true }
         let ids = DisplayEnumerator.onlineDisplayIDs().filter { CGDisplayMirrorsDisplay($0) == 0 }
-        return transact { config in
+        return transact(permanently ? .permanently : .forSession) { config in
             for id in ids {
                 let b = CGDisplayBounds(id).origin
                 let err = CGConfigureDisplayOrigin(config, id, Int32(b.x - target.x), Int32(b.y - target.y))

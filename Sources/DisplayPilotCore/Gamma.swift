@@ -41,6 +41,13 @@ public final class GammaController: @unchecked Sendable {
     private struct Table { var r: [CGGammaValue]; var g: [CGGammaValue]; var b: [CGGammaValue] }
     private var originals: [CGDirectDisplayID: Table] = [:]
     private var applied: [CGDirectDisplayID: Table] = [:]
+    /// Recent watchdog rewrites per display, to notice another app writing the same table.
+    private var rewrites: [CGDirectDisplayID: [Date]] = [:]
+    /// Displays where another app keeps replacing our table. We stop rewriting
+    /// it (each rewrite is a visible brightness/color jump) until the next apply().
+    public private(set) var conflicted: Set<CGDirectDisplayID> = []
+    private static let maxRewrites = 3
+    private static let rewriteWindow: TimeInterval = 10
     private let lock = NSLock()
 
     /// The display's own (ColorSync) table. Captured right before we first
@@ -89,7 +96,21 @@ public final class GammaController: @unchecked Sendable {
             b: base.b.map { transform($0, color.blue) }
         )
         applied[id] = table
+        conflicted.remove(id)
+        rewrites[id] = nil
         return set(id, table)
+    }
+
+    /// Whether the display currently shows `table` (checked at a few probe points).
+    private func isShowing(_ id: CGDirectDisplayID, _ table: Table) -> Bool? {
+        let n = UInt32(table.r.count)
+        var r = [CGGammaValue](repeating: 0, count: Int(n))
+        var g = r, b = r
+        var count: UInt32 = 0
+        guard CGGetDisplayTransferByTable(id, n, &r, &g, &b, &count) == .success, count == n else { return nil }
+        let probe = Int(n) - 1
+        return abs(r[probe] - table.r[probe]) <= 0.01 && abs(b[probe] - table.b[probe]) <= 0.01
+            && abs(g[probe / 2] - table.g[probe / 2]) <= 0.01
     }
 
     private func set(_ id: CGDirectDisplayID, _ t: Table) -> Bool {
@@ -103,9 +124,14 @@ public final class GammaController: @unchecked Sendable {
 
     @discardableResult
     private func restoreLocked(_ id: CGDirectDisplayID) -> Bool {
-        guard applied.removeValue(forKey: id) != nil else { return true }
+        guard let ours = applied.removeValue(forKey: id) else { return true }
+        conflicted.remove(id)
+        rewrites[id] = nil
         var ok = true
-        if let base = originals[id] { ok = set(id, base) }
+        // Only put the original back if our table is still the one showing:
+        // otherwise another app (or macOS) owns the table now, and writing an
+        // old snapshot over it would be a visible jump.
+        if let base = originals[id], isShowing(id, ours) != false { ok = set(id, base) }
         originals[id] = nil
         return ok
     }
@@ -121,22 +147,36 @@ public final class GammaController: @unchecked Sendable {
     /// our table when the live one drifted.
     public func reassertIfNeeded() {
         lock.lock(); defer { lock.unlock() }
-        for (id, table) in applied {
-            let n = UInt32(table.r.count)
-            var r = [CGGammaValue](repeating: 0, count: Int(n))
-            var g = r, b = r
-            var count: UInt32 = 0
-            guard CGGetDisplayTransferByTable(id, n, &r, &g, &b, &count) == .success, count == n else { continue }
-            let probe = Int(n) - 1
-            if abs(r[probe] - table.r[probe]) > 0.01 || abs(b[probe] - table.b[probe]) > 0.01 || abs(g[probe / 2] - table.g[probe / 2]) > 0.01 {
-                _ = set(id, table)
+        let now = Date()
+        for (id, table) in applied where !conflicted.contains(id) {
+            guard isShowing(id, table) == false else { continue }
+            // Drift once in a while (wake, Night Shift) is normal; drift over and
+            // over means another app writes this table too, so stop fighting it.
+            var recent = (rewrites[id] ?? []).filter { now.timeIntervalSince($0) < Self.rewriteWindow }
+            if recent.count >= Self.maxRewrites {
+                conflicted.insert(id)
+                rewrites[id] = nil
+                dpDebug("gamma: \(id) keeps being overwritten, stopped reasserting")
+                continue
             }
+            recent.append(now)
+            rewrites[id] = recent
+            _ = set(id, table)
         }
+    }
+
+    /// Clears the conflict state so the watchdog defends our tables again (wake).
+    public func resetConflicts() {
+        lock.lock(); defer { lock.unlock() }
+        conflicted.removeAll()
+        rewrites.removeAll()
     }
 
     public func forget(_ id: CGDirectDisplayID) {
         lock.lock(); defer { lock.unlock() }
         originals[id] = nil
         applied[id] = nil
+        conflicted.remove(id)
+        rewrites[id] = nil
     }
 }

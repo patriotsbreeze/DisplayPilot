@@ -51,6 +51,16 @@ public final class DisplayHub: ObservableObject {
     /// Panel modes to put back when a display that dropped out during an
     /// unconfirmed HiDPI switch comes back online.
     private var pendingModeRestore: [String: SavedMode] = [:]
+    /// HiDPI backings whose physical display went offline. Kept for a few
+    /// seconds so a short dropout (HDMI resync, monitor waking up) re-mirrors
+    /// the existing backing in one step instead of rebuilding it.
+    private var orphanedBackings: [String: DispatchWorkItem] = [:]
+    private static let orphanGraceSeconds: TimeInterval = 4
+    /// Recent times the HiDPI mirror had to be restored, per display key.
+    private var mirrorRestores: [String: [Date]] = [:]
+    private var reportedGammaConflicts: Set<CGDirectDisplayID> = []
+    private static let maxMirrorRestores = 3
+    private static let mirrorRestoreWindow: TimeInterval = 60
 
     struct SavedMode {
         let width: Int, height: Int, pixelWidth: Int, refresh: Double
@@ -95,6 +105,8 @@ public final class DisplayHub: ObservableObject {
         let center = NSWorkspace.shared.notificationCenter
         observers.append(center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
+                self?.mirrorRestores.removeAll()
+                GammaController.shared.resetConflicts()
                 self?.scheduleRefresh(delay: 2)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
                     self?.controllers.forEach {
@@ -158,7 +170,8 @@ public final class DisplayHub: ObservableObject {
         }
         let nextKeys = Set(next.map(\.key))
         for gone in controllers where !onlineIDs.contains(gone.id) {
-            if hiDPIConfirmation?.key == gone.key {
+            let wasUnconfirmed = hiDPIConfirmation?.key == gone.key
+            if wasUnconfirmed {
                 // Dropped out while the user was still deciding: the monitor most
                 // likely can't show the mode. Undo it when it comes back.
                 hiDPIConfirmation = nil
@@ -168,12 +181,17 @@ public final class DisplayHub: ObservableObject {
             gone.teardown()
             GammaController.shared.forget(gone.id)
             // A HiDPI backing screen without its physical display would linger
-            // as an invisible desktop (possibly holding the menu bar).
+            // as an invisible desktop (possibly holding the menu bar), but a short
+            // dropout shouldn't destroy and rebuild it: wait before removing it.
             if !nextKeys.contains(gone.key), virtualScreens.backingDisplayID(forKey: gone.key) != nil {
-                hiDPIGeneration[gone.key, default: 0] += 1
-                hiDPIPending.remove(gone.key)
-                hiDPIPreviousMode[gone.key] = nil
-                virtualScreens.removeBacking(forKey: gone.key)
+                // An unconfirmed switch that lost the signal is being undone: drop it now.
+                scheduleOrphanRemoval(gone.key, after: wasUnconfirmed ? 0 : Self.orphanGraceSeconds)
+            }
+        }
+        for key in nextKeys {
+            if let work = orphanedBackings.removeValue(forKey: key) {
+                dpDebug("hidpi: \(key) came back, keeping its backing")
+                work.cancel()
             }
         }
         controllers = next.sorted { a, b in
@@ -227,7 +245,10 @@ public final class DisplayHub: ObservableObject {
         if let backingID = virtualScreens.backingDisplayID(forKey: c.key) {
             if CGDisplayMirrorsDisplay(c.id) != backingID {
                 // macOS dropped the mirror (e.g. on wake). Restore it with the panel
-                // on its native mode at the refresh rate it had before HiDPI.
+                // on its native mode at the refresh rate it had before HiDPI, but
+                // not endlessly if something else keeps undoing it.
+                guard allowMirrorRestore(c) else { return }
+                dpDebug("hidpi: restoring mirror \(c.id) -> \(backingID) (was \(CGDisplayMirrorsDisplay(c.id)))")
                 let refresh = hiDPIPreviousMode[c.key]?.refreshRate ?? CGDisplayCopyDisplayMode(c.id)?.refreshRate ?? 60
                 let native = DisplayModes.nativeCGMode(for: c.id, refresh: refresh > 0 ? refresh : 60)
                 let pinned = native.map { native in
@@ -243,6 +264,51 @@ public final class DisplayHub: ObservableObject {
         }
     }
 
+    private func scheduleOrphanRemoval(_ key: String, after delay: TimeInterval) {
+        guard orphanedBackings[key] == nil else { return }
+        guard delay > 0 else { removeOrphanedBacking(key); return }
+        dpDebug("hidpi: \(key) went offline, removing its backing in \(delay)s unless it returns")
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.orphanedBackings[key] = nil
+            guard !self.controllers.contains(where: { $0.key == key }) else { return }
+            self.removeOrphanedBacking(key)
+        }
+        orphanedBackings[key] = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func removeOrphanedBacking(_ key: String) {
+        guard virtualScreens.backingDisplayID(forKey: key) != nil else { return }
+        dpDebug("hidpi: removing backing of offline \(key)")
+        hiDPIGeneration[key, default: 0] += 1
+        hiDPIPending.remove(key)
+        hiDPIPreviousMode[key] = nil
+        virtualScreens.removeBacking(forKey: key)
+    }
+
+    /// Records a mirror restore; false once it has happened too often recently,
+    /// which means another app (or macOS) keeps undoing it.
+    private func allowMirrorRestore(_ c: DisplayController) -> Bool {
+        let now = Date()
+        var recent = (mirrorRestores[c.key] ?? []).filter { now.timeIntervalSince($0) < Self.mirrorRestoreWindow }
+        guard recent.count < Self.maxMirrorRestores else {
+            // Give up cleanly: switch HiDPI scaling off (removing the backing, which
+            // would otherwise linger as an invisible screen) instead of fighting.
+            dpDebug("hidpi: mirror fight on \(c.key), turning HiDPI off")
+            c.settings.hiDPIScaling = false
+            if hiDPIConfirmation?.key == c.key { hiDPIConfirmation = nil }
+            deactivateHiDPI(c)
+            let others = conflictingApps
+            let who = others.isEmpty ? "Another app or macOS" : others.joined(separator: " / ")
+            lastError = "\(who) kept changing \(c.displayName)'s mirroring, so DisplayPilot turned HiDPI scaling off to stop the flicker. Quit the other app, then turn it back on."
+            return false
+        }
+        recent.append(now)
+        mirrorRestores[c.key] = recent
+        return true
+    }
+
     public func controller(for id: CGDirectDisplayID) -> DisplayController? {
         controllers.first { $0.id == id || $0.modeSourceID == id }
     }
@@ -253,6 +319,16 @@ public final class DisplayHub: ObservableObject {
 
     private func tick() {
         GammaController.shared.reassertIfNeeded()
+        let gammaConflicts = GammaController.shared.conflicted
+        if gammaConflicts != reportedGammaConflicts {
+            let fresh = gammaConflicts.subtracting(reportedGammaConflicts)
+            reportedGammaConflicts = gammaConflicts
+            if let id = fresh.first, let c = controller(for: id) {
+                let others = conflictingApps
+                let who = others.isEmpty ? "Another app" : others.joined(separator: " / ")
+                lastError = "\(who) keeps changing \(c.displayName)'s colors or dimming too, so DisplayPilot stopped re-applying its own to avoid flicker."
+            }
+        }
         var builtInValue: Double?
         for c in controllers {
             let v = c.pollNativeBrightness()
@@ -409,6 +485,7 @@ public final class DisplayHub: ObservableObject {
         guard !hiDPIPending.contains(c.key), VirtualDisplayManager.isSupported else { return }
         let generation = (hiDPIGeneration[c.key] ?? 0) + 1
         hiDPIGeneration[c.key] = generation
+        mirrorRestores[c.key] = nil
         let physical = c.id
         let origin = CGDisplayBounds(physical).origin
         let wasMain = CGDisplayIsMain(physical) != 0
@@ -467,7 +544,7 @@ public final class DisplayHub: ObservableObject {
                 ?? hiDPIModes.min { abs($0.width - preferredWidth) < abs($1.width - preferredWidth) }
             let setOK = mode.map { DisplayModes.set($0, on: virtualID, permanently: false) }
             dpDebug("hidpi: looks-like \(String(describing: mode.map { "\($0.width)x\($0.height)" })) set=\(String(describing: setOK))")
-            if wasMain { DisplayConfigurator.setMain(virtualID) }
+            if wasMain { DisplayConfigurator.setMain(virtualID, permanently: false) }
             // macOS settles the mirror asynchronously; check the panel mode once afterwards.
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
                 guard let self, self.hiDPIGeneration[c.key] == generation else { return }
@@ -483,6 +560,8 @@ public final class DisplayHub: ObservableObject {
         let generation = (hiDPIGeneration[c.key] ?? 0) + 1
         hiDPIGeneration[c.key] = generation
         hiDPIPending.remove(c.key)
+        mirrorRestores[c.key] = nil
+        orphanedBackings.removeValue(forKey: c.key)?.cancel()
         let previous = hiDPIPreviousMode.removeValue(forKey: c.key)
         guard let virtualID = virtualScreens.backingDisplayID(forKey: c.key) else { return }
         let origin = CGDisplayBounds(virtualID).origin
@@ -497,7 +576,7 @@ public final class DisplayHub: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
             guard self?.hiDPIGeneration[c.key] == generation else { return }
             DisplayConfigurator.transact(.forSession) { CGConfigureDisplayOrigin($0, physical, Int32(origin.x), Int32(origin.y)) }
-            if wasMain { DisplayConfigurator.setMain(physical) }
+            if wasMain { DisplayConfigurator.setMain(physical, permanently: false) }
             c.reloadModes()
             self?.scheduleRefresh()
         }
